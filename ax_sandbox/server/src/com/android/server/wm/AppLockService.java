@@ -1,6 +1,7 @@
 package com.android.server.wm;
 
 import static android.app.ActivityTaskManager.INVALID_TASK_ID;
+import static android.app.WindowConfiguration.WINDOWING_MODE_MULTI_WINDOW;
 import static android.app.AxSandboxManager.AppLockState.LOCKED;
 import static android.app.AxSandboxManager.AppLockState.NONE;
 import static android.app.AxSandboxManager.AppLockState.UNLOCKED;
@@ -369,6 +370,9 @@ public class AppLockService {
             }
             return true;
         }
+        // Drop a session that has timed out but was not removed yet, so that neither the prompt
+        // taking focus nor the target pausing can refresh it, and unlocking starts a new one.
+        markSessionLocked(target.packageName, target.mUserId);
 
         ActivityRecord duplicateTarget = null;
         boolean hideTarget = false;
@@ -472,6 +476,8 @@ public class AppLockService {
         }
 
         if (mLastFocusedAppKey != null && !mLastFocusedAppKey.equals(newKey)) {
+            // The timeout counts from when the app was left, not from when it was opened.
+            refreshSessionTimestamp(mLastFocusedAppKey);
             scheduleTimeoutLock(mLastFocusedAppKey);
             if (mRepository.getLockBehavior() == LOCK_BEHAVIOR_ON_LEAVE
                     && mUnlockedApps.contains(mLastFocusedAppKey)
@@ -481,9 +487,13 @@ public class AppLockService {
         }
         if (newKey != null) {
             cancelTimeoutLock(newKey);
-            if (mUnlockedApps.contains(newKey)) {
-                mUnlockTimestamps.put(newKey, SystemClock.elapsedRealtime());
+            // The timeout runnable does not run in deep sleep, so a session may have expired
+            // without being locked. Do not revive it when coming back from another app.
+            if (!newKey.equals(mLastFocusedAppKey) && mUnlockedApps.contains(newKey)
+                    && !isSessionUnlocked(newFocus.packageName, newFocus.mUserId)) {
+                lockSessionKey(newKey);
             }
+            refreshSessionTimestamp(newKey);
         }
         mLastFocusedAppKey = newKey;
         mLastFocusedTaskId = newTaskId;
@@ -518,7 +528,7 @@ public class AppLockService {
             target.finishIfPossible(reason, false);
             return;
         }
-        if (task.getDisplayId() != Display.DEFAULT_DISPLAY) {
+        if (task.getDisplayId() != Display.DEFAULT_DISPLAY || isInFloatingRoot(task)) {
             // A floating window on a secondary display has no home task behind it, and its owner
             // (e.g. LMOFreeform) only tears the window down once the task is gone. Closing the app
             // is what the user expects instead of leaving an empty black window behind.
@@ -534,6 +544,15 @@ public class AppLockService {
         if (displayArea != null) {
             displayArea.moveHomeRootTaskToFront(reason);
         }
+    }
+
+    private static final String LMO_FREEFORM_ROOT_NAME = "LmoFreeform";
+
+    private static boolean isInFloatingRoot(Task task) {
+        final Task rootTask = task.getRootTask();
+        return rootTask != null && rootTask != task && rootTask.mCreatedByOrganizer
+                && rootTask.getWindowingMode() == WINDOWING_MODE_MULTI_WINDOW
+                && LMO_FREEFORM_ROOT_NAME.equals(rootTask.mName);
     }
 
     /**
@@ -557,7 +576,13 @@ public class AppLockService {
      */
     public void onActivityPaused(ActivityRecord r) {
         if (r == null || !hasLockedPackages()) return;
-        if (mRepository.getLockBehavior() != LOCK_BEHAVIOR_ON_LEAVE) return;
+        final int behavior = mRepository.getLockBehavior();
+        if (behavior == LOCK_BEHAVIOR_TIMEOUT) {
+            // Also covers the screen turning off, which does not change the focused app.
+            refreshSessionTimestamp(sessionKey(r));
+            return;
+        }
+        if (behavior != LOCK_BEHAVIOR_ON_LEAVE) return;
         if (!mRepository.isAppLocked(r.packageName, r.mUserId)) return;
         final String packageName = r.packageName;
         final int userId = r.mUserId;
@@ -868,6 +893,12 @@ public class AppLockService {
         }
     }
 
+    private void refreshSessionTimestamp(String key) {
+        if (mUnlockedApps.contains(key)) {
+            mUnlockTimestamps.put(key, SystemClock.elapsedRealtime());
+        }
+    }
+
     private void markSessionUnlocked(String packageName, int userId) {
         String key = sessionKey(userId, packageName);
         if (mUnlockedApps.add(key)) {
@@ -1065,7 +1096,10 @@ public class AppLockService {
             PackageManager pm = (mContext != null) ? mContext.getPackageManager() : null;
             if (pm != null) {
                 try {
-                    if (pm.resolveActivity(appLockerIntent, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+                    final int flags = PackageManager.MATCH_DEFAULT_ONLY
+                            | PackageManager.MATCH_DIRECT_BOOT_AWARE
+                            | PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
+                    if (pm.resolveActivity(appLockerIntent, flags) != null) {
                         mConfirmIntent = appLockerIntent;
                         return mConfirmIntent;
                     }
